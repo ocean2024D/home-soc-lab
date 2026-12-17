@@ -72,7 +72,7 @@ flowchart LR
 
 **Source:** Wazuh *Vulnerability Detection → Inventory*, filter `agent.id: 002`
 
-![Wazuh vulnerability inventory for ubuntu-vm](screenshots/day1-vulnerability-inventory.png)
+![Wazuh vulnerability inventory for ubuntu-vm](day1-vulnerability-inventory.png)
 *Wazuh Vulnerability Detection → Inventory for agent 002: 161 findings, all visible ones in the kernel package.*
 
 ### Summary
@@ -83,7 +83,7 @@ flowchart LR
 
 ### Update – full scan completed (17 Dec)
 
-![Vulnerability Detection dashboard for ubuntu-vm](screenshots/day2-vulnerability-dashboard.png)
+![Vulnerability Detection dashboard for ubuntu-vm](day2-vulnerability-dashboard.png)
 *Vulnerability Detection dashboard after the full scan of agent 002.*
 
 | Severity | Count |
@@ -147,20 +147,20 @@ Wazuh **Malware Detection** raised **49 alerts** on `ubuntu-vm`.
 | Signature | `bash\|^/bin/sh\|file\.h\|proc\.h\|/dev/\|^/bin/.*sh` (Generic) |
 | Compliance mapping | GDPR `IV_35.7.d` (added automatically by Wazuh) |
 
-![Rootcheck alerts list](screenshots/day2-rootcheck-alerts-list.png)
+![Rootcheck alerts list](day2-rootcheck-alerts-list.png)
 *Events tab: the same rule 510 fires every few seconds during a rootcheck scan.*
 
-![Malware Detection dashboard](screenshots/day2-malware-detection-dashboard.png)
+![Malware Detection dashboard](day2-malware-detection-dashboard.png)
 *Two bursts: ~29 alerts at the first scan (16 Dec, 22:10) and ~20 at the next scan (17 Dec, ~09:50). 29 + 20 = 49. The scan repeats, so the noise repeats.*
 
 ### Investigation
 
 **Step 1 – Which file and why?**
 
-![Alert detail for /usr/bin/chmod](screenshots/day2-alert-detail-chmod.png)
+![Alert detail for /usr/bin/chmod](day2-alert-detail-chmod.png)
 *`/usr/bin/chmod` was flagged because it contains a string matching the generic signature (e.g. `/dev/`). This is a text match, not detected malicious behaviour.*
 
-![Alert detail for /usr/bin/env](screenshots/day2-alert-detail-env.png)
+![Alert detail for /usr/bin/env](day2-alert-detail-env.png)
 *Same signature on `/usr/bin/env`. The alert detail also shows the GDPR mapping.*
 
 **Step 2 – Is the file original?** Both files come from the `coreutils` package. I compared them with the official package hashes:
@@ -173,7 +173,7 @@ Result: **no output** → every file in `coreutils` matches the original Ubuntu 
 ```bash
 sudo dpkg --verify
 ```
-Result: [full output](logs/day2-dpkg-verify.txt). **No system binary is listed.** All lines belong to the Wazuh agent itself:
+Result: [full output](day2-dpkg-verify.txt). **No system binary is listed.** All lines belong to the Wazuh agent itself:
 
 | Output | Meaning | Verdict |
 | --- | --- | --- |
@@ -201,12 +201,12 @@ How I got the list of flagged files (inside the Wazuh manager container):
 ```bash
 grep "Trojaned version" /var/ossec/logs/alerts/alerts.log | grep -o "file '[^']*'" | sort -u
 ```
-![Flagged files listed from the manager container](screenshots/day2-flagged-files-list.png)
+![Flagged files listed from the manager container](day2-flagged-files-list.png)
 *Docker Desktop → wazuh.manager container → Exec: unique list of files flagged as trojaned.*
 
 Result: 20 paths, but only **10 programs**. On Ubuntu `/bin` is a link to `/usr/bin`, so every file appears twice. All 10 belong to the `coreutils` package, which passed `dpkg --verify`.
 
-![Custom rule in local_rules.xml](screenshots/day2-local-rules-xml.png)
+![Custom rule in local_rules.xml](day2-local-rules-xml.png)
 *Wazuh dashboard → Server management → Rules → Custom rules → local_rules.xml: rule 100100 added under the default example.*
 
 *Status: ✅ applied and verified.*
@@ -218,7 +218,7 @@ Result: 20 paths, but only **10 programs**. On Ubuntu `/bin` is a link to `/usr/
 | Last alert | 17 Dec, 09:54 | none after the rule (applied ~10:38) |
 | Rootcheck scan after the rule | – | ✅ completed (agent restarted, "Ending rootcheck scan" in the agent log) |
 
-![Rule 510 search after the rule](screenshots/day2-rule-verified.png)
+![Rule 510 search after the rule](day2-rule-verified.png)
 *DQL search `rule.id:510` up to 17 Dec, 11:15. The newest alert is still 09:54. A full rootcheck scan ran after the rule and produced no new alerts.*
 
 Commands used:
@@ -252,10 +252,10 @@ Wazuh tags many of its rules with compliance requirements (GDPR, PCI DSS, HIPAA,
 | `IV_35.7.d` | Art. 35(7)(d): measures and safeguards to address risks | Integrity and anomaly checks (e.g. rootcheck, file integrity) |
 | `IV_32.2` | Art. 32(2): risks of unauthorised access, alteration or loss of data | Authentication and access events (e.g. logins, sudo) |
 
-![GDPR dashboard](screenshots/day2-gdpr-dashboard.png)
+![GDPR dashboard](day2-gdpr-dashboard.png)
 *All GDPR-tagged alerts come from `ubuntu-vm`. Most carry `IV_35.7.d`.*
 
-![GDPR requirements over time](screenshots/day2-gdpr-over-time.png)
+![GDPR requirements over time](day2-gdpr-over-time.png)
 *One big peak (~460 alerts) around 22:30 on 16 Dec, right after the agent was installed and ran its first scans, then a small rise at the next scan this morning.*
 
 **Takeaway:** the same alert can serve two audiences: the SOC analyst (is it a threat?) and the compliance team (which control does it prove?). Tuning false positives also cleans up the compliance reports.
