@@ -32,7 +32,7 @@ flowchart LR
 | --- | --- | --- |
 | Wazuh (Docker) | SIEM, log collection, vulnerability detection | ✅ Running |
 | Wazuh agent | Endpoint monitoring on the Ubuntu VM | ✅ Running |
-| Suricata | Network IDS | ⏳ Planned |
+| Suricata | Network IDS | ✅ Running |
 | Shuffle | SOAR, automated playbooks | ⏳ Planned |
 | VirusTotal API | IP / domain / hash reputation | ⏳ Planned |
 | TheHive | Case management | ⏳ Planned |
@@ -273,6 +273,107 @@ Wazuh tags many of its rules with compliance requirements (GDPR, PCI DSS, HIPAA,
 
 ---
 
+## Day 3 – 17 December 2026: Suricata (network IDS) connected to Wazuh
+
+**Goal:** see network attacks in Wazuh, not only host events. Suricata runs on the monitored VM, writes its alerts to `eve.json`, and the Wazuh agent forwards that file to the manager.
+
+**Setup (about 3 minutes for the install itself):**
+```bash
+# 1. install
+sudo apt update
+sudo apt install suricata -y
+suricata -V                      # → 8.0.3
+
+# 2. listen on the VM's network card (found with: ip a)
+sudo sed -i 's/interface: eth0/interface: enp0s3/g' /etc/suricata/suricata.yaml
+
+# 3. download the free Emerging Threats rules and restart
+sudo suricata-update
+sudo systemctl restart suricata
+sudo systemctl status suricata   # → active (running)
+
+# 4. tell the Wazuh agent to read Suricata's alerts
+echo '<ossec_config><localfile><log_format>json</log_format><location>/var/log/suricata/eve.json</location></localfile></ossec_config>' | sudo tee -a /var/ossec/etc/ossec.conf
+sudo tail -3 /var/ossec/etc/ossec.conf   # check the lines were added
+sudo systemctl restart wazuh-agent
+```
+*Wazuh already ships with Suricata decoders and rules, so nothing is needed on the manager.*
+
+**Test:** `testmynids.org` is a harmless page made for testing IDS tools (`sudo apt install curl -y` first, curl was not installed):
+```bash
+curl http://testmynids.org/uid/index.html
+```
+
+**Result – first Suricata alert in Wazuh** (Threat Hunting, DQL `rule.groups:suricata`):
+
+![First Suricata alert in Wazuh](day3-suricata-first-alert.png)
+*Rule 86601, level 3: "ET INFO GNU/Linux APT User-Agent Outbound likely related to package management". Suricata saw the VM download curl with `apt`. Low severity and expected, but it proves the full chain works: network traffic → Suricata → eve.json → Wazuh agent → Wazuh dashboard.*
+
+*Status: ✅ pipeline working · ⏳ waiting for the testmynids alert (expected: "GPL ATTACK_RESPONSE id check returned root").*
+
+### Detection engineering: custom Suricata rule for outbound port scans
+**Test:** `sudo nmap -Pn -p 1-100 scanme.nmap.org` from the monitored VM (`scanme.nmap.org` is Nmap's official target that allows scanning; `-Pn` because VirtualBox NAT blocks ping).
+
+**Gap found:** no alert. The Emerging Threats rules do include outbound scan rules, but they target specific ports across *many hosts* (horizontal scans, e.g. SSH/445 worms). My test was *one host, many ports* (vertical scan), which none of them covered.
+
+**Rule written** (`/var/lib/suricata/rules/local.rules`, added under `rule-files` in `suricata.yaml`):
+```
+alert tcp $HOME_NET any -> $EXTERNAL_NET any (msg:"LAB - Possible outbound port scan"; flags:S; detection_filter:track by_src, count 20, seconds 10; classtype:attempted-recon; sid:1000001; rev:1;)
+```
+- Only connection attempts (`flags:S`) from my network to the outside
+- Alert when one source sends **more than 20 SYNs in 10 seconds**
+- MITRE ATT&CK: **T1046 – Network Service Discovery**
+- Why it matters: an internal host scanning outward can mean a compromised machine, malware or misuse
+
+**Validation:** `sudo suricata -T` (config loaded), restart, re-run the scan:
+
+![Custom rule firing in Wazuh](day3-custom-rule-portscan.png)
+*Wazuh Threat Hunting, `rule.groups:suricata`: "LAB - Possible outbound port scan" from ubuntu-vm. ✅ Detection works end to end: nmap → Suricata custom rule → eve.json → Wazuh.*
+
+**Tuning needed (next step):**
+| Problem | Fix |
+| --- | --- |
+| One scan created **~80 alerts** (one per SYN after the threshold) | Replace `detection_filter` with `threshold: type both, track by_src, count 20, seconds 10` → 1 alert per scan window |
+| Arrives in Wazuh as **level 3** (all Suricata alerts use rule 86601) | Custom Wazuh rule on `data.alert.signature_id: 1000001` with a higher level (e.g. 10) |
+| Slow scans (below 20 SYN / 10 s) are missed | Known trade-off: lower threshold = more false positives |
+
+### Attack simulation 2: Denial of Service (SYN flood)
+**Goal:** generate a DoS and detect it. Done safely: the target is my own machine (the VM's gateway `10.0.2.2`, i.e. the Windows host), never an external site. One VM = single-source **DoS** (a real DDoS is distributed across many hosts).
+
+**Tool:** `hping3` crafts raw packets. `--flood` sends SYN packets as fast as possible.
+```bash
+sudo apt install hping3 -y
+# custom Suricata rule: >100 SYN to one destination in 1 second
+echo 'alert tcp $HOME_NET any -> any any (msg:"LAB - Possible SYN flood (DoS)"; flags:S; threshold:type both, track by_dst, count 100, seconds 1; classtype:attempted-dos; sid:1000002; rev:1;)' | sudo tee /var/lib/suricata/rules/local.rules
+sudo systemctl restart suricata
+# the attack (stop with Ctrl+C after ~5s)
+sudo hping3 -S --flood -p 80 10.0.2.2
+```
+
+![SYN flood detected in Wazuh](day3-dos-syn-flood.png)
+*Wazuh Threat Hunting: "LAB - Possible SYN flood (DoS)" from ubuntu-vm. ✅ Detection works.*
+
+**Raising the alert level in Wazuh.** All Suricata alerts arrive as rule 86601, level 3 — too low for a DoS. I wrote a custom Wazuh rule that matches only my DoS signature and raises it to level 10:
+```xml
+<group name="suricata,attack,">
+  <rule id="100200" level="10">
+    <if_sid>86601</if_sid>
+    <field name="data.alert.signature_id">1000002</field>
+    <description>Suricata: SYN flood / DoS attack detected (LAB custom rule)</description>
+    <mitre>
+      <id>T1498</id>
+    </mitre>
+  </rule>
+</group>
+```
+MITRE ATT&CK: **T1498 – Network Denial of Service**.
+
+**DoS vs DDoS:** DoS = one source (what I did). DDoS = many sources at once, usually a botnet of compromised machines; much harder to stop because you can't just block one IP. Mitigation at scale uses services like Cloudflare, Akamai or AWS Shield that absorb the traffic before it reaches the server.
+
+**⚠️ Safety / legality:** flooding is only legal against your own systems. Never run this against a company network or someone else's server without written permission.
+
+---
+
 ## Roadmap
 - [x] Docker Desktop + Wazuh manager
 - [x] Wazuh agent on Ubuntu VM
@@ -280,13 +381,14 @@ Wazuh tags many of its rules with compliance requirements (GDPR, PCI DSS, HIPAA,
 - [x] First alert triage: rootcheck false positive
 - [x] Apply the tuning rule and confirm the alerts stop
 - [ ] Patch and rescan (before/after comparison)
-- [ ] Suricata → Wazuh integration
+- [x] Suricata → Wazuh integration
 - [ ] Real-time File Integrity Monitoring on `/usr/bin`, `/usr/sbin`
 - [ ] Wazuh + VirusTotal integration (automatic hash check of changed files)
 - [ ] Shuffle + VirusTotal playbook (IP reputation)
 - [ ] TheHive automatic case creation
 - [ ] MISP threat intelligence
-- [ ] Attack simulations: port scan (Suricata), SSH brute force (Wazuh), suspicious file hash (VirusTotal)
+- [x] Attack simulations: outbound port scan + SYN flood DoS (custom Suricata + Wazuh rules)
+- [ ] More attack simulations: SSH brute force (Wazuh), suspicious file hash (VirusTotal)
 - [ ] MITRE ATT&CK mapping and GDPR compliance dashboard
 - [ ] Microsoft Sentinel version with Logic Apps playbooks
 - [ ] 3-minute demo video
